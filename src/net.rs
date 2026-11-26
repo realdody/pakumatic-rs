@@ -9,6 +9,12 @@ use std::time::Duration;
 pub trait Fetcher: Sync {
     fn get(&self, url: &str) -> Result<Vec<u8>>;
     fn post_json(&self, url: &str, body: &Value) -> Result<Value>;
+    /// Fetch bytes `start..=end` of `url` with an HTTP `Range` request.
+    /// The server must answer `206 Partial Content` with exactly that slice.
+    fn get_range(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+        let _ = (url, start, end);
+        bail!("ranged requests are not supported by this fetcher")
+    }
 }
 
 pub struct Http {
@@ -55,6 +61,30 @@ impl Fetcher for Http {
             bail!("POST {url}: HTTP {}", resp.status());
         }
         Ok(resp.json()?)
+    }
+
+    fn get_range(&self, url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
+        if let Some(path) = url.strip_prefix("file://") {
+            let data = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+            let end = (end as usize + 1).min(data.len());
+            let start = (start as usize).min(end);
+            return Ok(data[start..end].to_vec());
+        }
+        let resp = self
+            .client
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .send()
+            .with_context(|| format!("GET {url} (range {start}-{end})"))?;
+        // A server that ignores Range answers 200 with the whole file, which
+        // would blow up decompression; require 206.
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            bail!(
+                "GET {url}: expected 206 Partial Content, got HTTP {}",
+                resp.status()
+            );
+        }
+        Ok(resp.bytes()?.to_vec())
     }
 }
 

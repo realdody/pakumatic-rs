@@ -166,11 +166,43 @@ your changes, and exactly what *merge* or *use pack* would do to your file.
    chose. So a decision like "keep mine" is remembered and is not raised again
    until the pack changes that file again.
 
+## CurseForge API key
+
+Resolving CurseForge pack downloads needs a Flame API key, which CurseForge
+does not hand out but ships inside its own desktop app. `pakumatic flame-key`
+retrieves it the way FjordLauncher does — it range-requests the single SquashFS
+block of the CurseForge Linux AppImage that contains the key (~84 KiB, not the
+whole ~130 MiB app), inflates just that block, and reads `cfCoreApiKey` out of
+it. (Reimplemented in Rust in `src/flame_key.rs`; see the file header for
+attribution — only the technique is shared, not the C++/Qt code.)
+
+```sh
+pakumatic flame-key            # fetch and cache (~/.config/pakumatic/flame_api_key, mode 0600)
+pakumatic flame-key --show     # also print it
+pakumatic flame-key --refresh  # re-fetch
+```
+
+The byte offsets are specific to one build of the CurseForge app and go stale
+when it updates; find fresh ones with
+[appimage-token-finder](https://github.com/unmojang/appimage-token-finder) and
+pass them without recompiling:
+
+```sh
+PAKUMATIC_FLAME_APPIMAGE_URL=https://curseforge.overwolf.com/electron/linux/CurseForge-X.Y.Z.AppImage \
+PAKUMATIC_FLAME_BLOCK_START=... PAKUMATIC_FLAME_BLOCK_SIZE=... \
+pakumatic flame-key --refresh
+```
+
+`PAKUMATIC_FLAME_API_KEY` overrides everything if you already have a key.
+This pulls a key out of a third party's app — use it to update your own packs,
+respect CurseForge's terms, and don't redistribute the key.
+
 ## Limitations / next steps
 
-* Only Modrinth `.mrpack`. CurseForge packs need an API key to resolve file
-  download URLs. The planner is format-independent, so adding them only
-  needs a CurseForge reader in `mrpack.rs`/`session.rs`.
+* Only Modrinth `.mrpack` packs are read so far. CurseForge key retrieval is
+  implemented (above); reading CurseForge `manifest.json` packs still needs a
+  CurseForge reader in `mrpack.rs`/`session.rs`, after which the
+  format-independent planner handles the rest.
 * The modloader/server launcher is not installed automatically. Only the
   commands are printed.
 

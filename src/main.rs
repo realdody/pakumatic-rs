@@ -1,6 +1,7 @@
 //! pakumatic – update Minecraft modpack servers without losing your changes.
 
 mod apply;
+mod flame_key;
 mod mrpack;
 mod net;
 mod plan;
@@ -68,6 +69,16 @@ enum Cmd {
     Rollback {
         #[arg(default_value = ".")]
         dir: PathBuf,
+    },
+    /// Fetch the official CurseForge (Flame) API key from the CurseForge app
+    /// and cache it, so CurseForge packs can be resolved. See `flame_key.rs`.
+    FlameKey {
+        /// Fetch again even if a key is already cached
+        #[arg(long)]
+        refresh: bool,
+        /// Print the key to stdout (otherwise only its length is shown)
+        #[arg(long)]
+        show: bool,
     },
 }
 
@@ -153,6 +164,33 @@ fn main() -> Result<()> {
             println!("{}", apply::rollback(&dir)?);
             Ok(())
         }
+        Cmd::FlameKey { refresh, show } => {
+            if let Some(key) = flame_key::cached()?.filter(|_| !refresh) {
+                report_key(&key, show, "already cached");
+                return Ok(());
+            }
+            let fetcher = net::Http::new()?;
+            let offsets = flame_key::Offsets::default().with_env()?;
+            println!(
+                "Fetching CurseForge core API key (downloads ~{} KiB)...",
+                offsets.block_size / 1024
+            );
+            let key = flame_key::fetch(&fetcher, &offsets)?;
+            let path = flame_key::store(&key)?;
+            report_key(&key, show, &format!("cached to {}", path.display()));
+            Ok(())
+        }
+    }
+}
+
+fn report_key(key: &str, show: bool, note: &str) {
+    if show {
+        println!("{key}");
+    } else {
+        println!(
+            "Got CurseForge API key ({} chars, {note}). Pass --show to print it.",
+            key.len()
+        );
     }
 }
 
