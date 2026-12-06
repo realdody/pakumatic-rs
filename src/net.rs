@@ -1,4 +1,6 @@
 //! HTTP access: downloading files and talking to the Modrinth API.
+//! The CurseForge API lives in `curseforge.rs`; it goes through
+//! [`Fetcher::cf_get`] / [`Fetcher::cf_post`], which add the API key.
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -15,10 +17,43 @@ pub trait Fetcher: Sync {
         let _ = (url, start, end);
         bail!("ranged requests are not supported by this fetcher")
     }
+    /// GET against the CurseForge API with the `x-api-key` header.
+    fn cf_get(&self, url: &str) -> Result<Value> {
+        let _ = url;
+        bail!("CurseForge requests are not supported by this fetcher")
+    }
+    /// POST JSON against the CurseForge API with the `x-api-key` header.
+    fn cf_post(&self, url: &str, body: &Value) -> Result<Value> {
+        let _ = (url, body);
+        bail!("CurseForge requests are not supported by this fetcher")
+    }
+    /// Whether a CurseForge API key is available.
+    fn has_cf_key(&self) -> bool {
+        false
+    }
 }
+
+pub const NO_CF_KEY: &str = "no CurseForge API key; run `pakumatic flame-key` first \
+     (or set PAKUMATIC_FLAME_API_KEY)";
 
 pub struct Http {
     client: reqwest::blocking::Client,
+    cf_key: std::sync::RwLock<Option<String>>,
+}
+
+/// The key may only ever go to the CurseForge API host (never to download
+/// CDNs or any other host a pack points at).
+pub fn cf_key_allowed(url: &str) -> bool {
+    let host = |u: &str| {
+        reqwest::Url::parse(u)
+            .ok()
+            .filter(|u| u.scheme() == "https" || u.scheme() == "http")
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    };
+    match (host(url), host(&crate::curseforge::api_base())) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 impl Http {
@@ -30,7 +65,39 @@ impl Http {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .build()?;
-        Ok(Self { client })
+        let cf_key = crate::flame_key::cached().ok().flatten();
+        Ok(Self {
+            client,
+            cf_key: std::sync::RwLock::new(cf_key),
+        })
+    }
+
+    /// Use a key fetched after startup (`flame-key` from the TUI).
+    pub fn set_cf_key(&self, key: String) {
+        *self.cf_key.write().unwrap() = Some(key);
+    }
+
+    fn cf_request(
+        &self,
+        url: &str,
+        build: impl FnOnce(&reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Value> {
+        let key = self.cf_key.read().unwrap().clone().context(NO_CF_KEY)?;
+        if !cf_key_allowed(url) {
+            bail!("refusing to send the CurseForge API key to {url}");
+        }
+        let resp = build(&self.client)
+            .header("x-api-key", key)
+            .send()
+            .with_context(|| format!("CurseForge API {url}"))?;
+        match resp.status() {
+            s if s.is_success() => Ok(resp.json()?),
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED => bail!(
+                "CurseForge API {url}: HTTP {} - the API key was rejected; try `pakumatic flame-key --refresh`",
+                resp.status()
+            ),
+            s => bail!("CurseForge API {url}: HTTP {s}"),
+        }
     }
 }
 
@@ -85,6 +152,18 @@ impl Fetcher for Http {
             );
         }
         Ok(resp.bytes()?.to_vec())
+    }
+
+    fn cf_get(&self, url: &str) -> Result<Value> {
+        self.cf_request(url, |c| c.get(url))
+    }
+
+    fn cf_post(&self, url: &str, body: &Value) -> Result<Value> {
+        self.cf_request(url, |c| c.post(url).json(body))
+    }
+
+    fn has_cf_key(&self) -> bool {
+        self.cf_key.read().unwrap().is_some()
     }
 }
 
@@ -141,6 +220,40 @@ pub fn project_versions(f: &dyn Fetcher, project: &str) -> Result<Vec<Version>> 
     Ok(v)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchHit {
+    pub project_id: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub downloads: u64,
+}
+
+/// Search Modrinth modpacks by name.
+pub fn search_modpacks(f: &dyn Fetcher, query: &str) -> Result<Vec<SearchHit>> {
+    #[derive(Deserialize)]
+    struct Resp {
+        hits: Vec<SearchHit>,
+    }
+    let url = reqwest::Url::parse_with_params(
+        &format!("{}/search", api_base()),
+        &[
+            ("query", query),
+            ("facets", r#"[["project_type:modpack"]]"#),
+            ("limit", "30"),
+        ],
+    )?;
+    let data = f.get(url.as_str())?;
+    let resp: Resp = serde_json::from_slice(&data).context("unexpected Modrinth response")?;
+    Ok(resp.hits)
+}
+
 /// Map sha1 -> Modrinth project id for the given files (unknown ones omitted).
 pub fn projects_by_sha1(f: &dyn Fetcher, sha1s: &[String]) -> Result<BTreeMap<String, String>> {
     if sha1s.is_empty() {
@@ -160,4 +273,28 @@ pub fn projects_by_sha1(f: &dyn Fetcher, sha1s: &[String]) -> Result<BTreeMap<St
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curseforge_key_only_goes_to_the_api_host() {
+        assert!(cf_key_allowed("https://api.curseforge.com/v1/mods/files"));
+        assert!(cf_key_allowed("https://API.curseforge.com/v1/mods"));
+        assert!(!cf_key_allowed("https://edge.forgecdn.net/files/1/2/a.jar"));
+        assert!(!cf_key_allowed("https://www.curseforge.com/minecraft"));
+        assert!(!cf_key_allowed(
+            "https://api.curseforge.com.evil.example/v1"
+        ));
+        assert!(!cf_key_allowed(
+            "https://evil.example/?https://api.curseforge.com"
+        ));
+        assert!(!cf_key_allowed(
+            "https://user@evil.example/api.curseforge.com"
+        ));
+        assert!(!cf_key_allowed("file:///etc/passwd"));
+        assert!(!cf_key_allowed("not a url"));
+    }
 }

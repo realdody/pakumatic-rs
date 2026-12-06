@@ -12,7 +12,7 @@
 //! hash (and content) of every override so user edits can be detected.
 
 use crate::mrpack::Pack;
-use crate::util::{join, sanitize_rel_path};
+use crate::util::{Hashes, join, sanitize_rel_path};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,21 +34,46 @@ pub struct State {
     pub updated_at: u64,
 }
 
+/// Where a pack's versions can be listed. State files written before
+/// CurseForge support have no `provider` field and are Modrinth.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Modrinth,
+    CurseForge,
+}
+
+impl Provider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Modrinth => "Modrinth",
+            Provider::CurseForge => "CurseForge",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PackMeta {
     pub name: String,
     pub version_id: String,
-    /// Modrinth project id/slug, when known, so updates can be listed.
+    /// Which platform `project` lives on.
+    #[serde(default)]
+    pub provider: Provider,
+    /// Modrinth project id/slug or CurseForge project ID, when known, so
+    /// updates can be listed.
     #[serde(default)]
     pub project: Option<String>,
-    /// Modrinth version id of the installed pack, when known.
-    #[serde(default)]
-    pub modrinth_version: Option<String>,
+    /// Modrinth version id / CurseForge file ID of the installed pack.
+    #[serde(default, alias = "modrinth_version")]
+    pub provider_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IndexRecord {
-    pub sha512: String,
+    /// sha512 (+ sha1); CurseForge files have only sha1.
+    #[serde(flatten)]
+    pub hashes: Hashes,
     pub identity: String,
 }
 
@@ -115,7 +140,7 @@ pub fn from_pack(pack: &Pack) -> (State, BTreeMap<String, Vec<u8>>) {
         st.files.insert(
             f.path.clone(),
             IndexRecord {
-                sha512: f.sha512.clone(),
+                hashes: f.hashes.clone(),
                 identity: f.identity(),
             },
         );
@@ -155,4 +180,29 @@ pub fn write_bases(root: &Path, bases: &BTreeMap<String, Vec<u8>>) -> Result<()>
     }
     fs::rename(tmp, dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_state_written_before_curseforge_support() {
+        let old = r#"{
+            "format": 1,
+            "pack": {"name": "P", "version_id": "1", "project": "abc", "modrinth_version": "v1"},
+            "dependencies": {"minecraft": "1.21.1"},
+            "files": {"mods/a.jar": {"sha512": "aa", "identity": "modrinth:A"}},
+            "overrides": {},
+            "updated_at": 0
+        }"#;
+        let st: State = serde_json::from_str(old).unwrap();
+        assert_eq!(st.pack.provider, Provider::Modrinth);
+        assert_eq!(st.pack.provider_version.as_deref(), Some("v1"));
+        assert_eq!(st.files["mods/a.jar"].hashes.sha512, "aa");
+        assert_eq!(st.files["mods/a.jar"].hashes.sha1, "");
+        // and round-trips with the new fields
+        let again: State = serde_json::from_slice(&serde_json::to_vec(&st).unwrap()).unwrap();
+        assert_eq!(again, st);
+    }
 }

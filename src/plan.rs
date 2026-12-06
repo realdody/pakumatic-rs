@@ -10,12 +10,12 @@
 //! when the new pack starts shipping a mod the user had added by hand, in
 //! which case the user's duplicate jar is offered for replacement.
 
-use crate::mrpack::{Pack, PackFile, is_mergeable};
+use crate::mrpack::{Pack, PackFile, is_mergeable, is_project_identity};
 use crate::state::{self, IndexRecord, OverrideRecord, PackMeta, State};
-use crate::util::{as_text, join, sha512_hex};
+use crate::util::{Hashes, as_text, join, sha512_hex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
@@ -84,12 +84,12 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disk {
     Missing,
-    Present(String),
-    Disabled(String),
+    Present(Hashes),
+    Disabled(Hashes),
 }
 
 impl Disk {
-    pub fn hash(&self) -> Option<&str> {
+    pub fn hash(&self) -> Option<&Hashes> {
         match self {
             Disk::Missing => None,
             Disk::Present(h) | Disk::Disabled(h) => Some(h),
@@ -100,7 +100,7 @@ impl Disk {
 #[derive(Debug, Clone)]
 pub struct OldIndex {
     pub path: String,
-    pub sha512: String,
+    pub hashes: Hashes,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +172,9 @@ pub struct Plan {
     pub dep_changes: Vec<DepChange>,
     pub items: Vec<Item>,
     pub warnings: Vec<String>,
+    /// Extra folders (e.g. ~/Downloads) searched for files that can't be
+    /// downloaded automatically.
+    pub blocked_dirs: Vec<PathBuf>,
 }
 
 impl Plan {
@@ -182,10 +185,10 @@ impl Plan {
 
 pub fn disk_state(root: &Path, rel: &str) -> Disk {
     if let Ok(data) = fs::read(join(root, rel)) {
-        return Disk::Present(sha512_hex(&data));
+        return Disk::Present(Hashes::of(&data));
     }
     if let Ok(data) = fs::read(join(root, &format!("{rel}.disabled"))) {
-        return Disk::Disabled(sha512_hex(&data));
+        return Disk::Disabled(Hashes::of(&data));
     }
     Disk::Missing
 }
@@ -211,7 +214,7 @@ fn pair_index<'a>(
     }
     // Identities stored by older versions may be path based; recompute those.
     let old_id = |p: &String, r: &IndexRecord| {
-        if r.identity.starts_with("modrinth:") {
+        if is_project_identity(&r.identity) {
             r.identity.clone()
         } else {
             crate::mrpack::identity_for(p, &[])
@@ -250,14 +253,15 @@ fn kind_of(path: &str) -> Kind {
 
 /// Build the update plan.
 ///
-/// `untracked_projects` maps untracked jars in `mods/` (path) to their Modrinth
-/// project id, used to spot mods the user added that the pack now ships.
+/// `untracked_projects` maps untracked jars in `mods/` (path) to the project
+/// identities they were recognised as (`modrinth:<id>`, `curseforge:<id>`),
+/// used to spot mods the user added that the pack now ships.
 pub fn build(
     root: &Path,
     old: Option<&State>,
     new: &Pack,
     new_meta: PackMeta,
-    untracked_projects: &BTreeMap<String, String>,
+    untracked_projects: &BTreeMap<String, Vec<String>>,
     bases: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Plan {
     let mut items = Vec::new();
@@ -276,6 +280,28 @@ pub fn build(
     // ---- index files (mods, resource packs, ...) -------------------------
     for (o, n) in pair_index(&old_state.files, &new.files) {
         items.push(plan_index(root, o, n, untracked_projects));
+    }
+    // A file that can't be downloaded automatically, which the owner already
+    // put into its folder by hand under another name: the install reuses it
+    // (`apply::find_local`), so the loose copy goes, or there'd be two.
+    let tracked: BTreeSet<String> = old_state
+        .files
+        .keys()
+        .chain(new.files.iter().map(|f| &f.path))
+        .flat_map(|p| [p.clone(), format!("{p}.disabled")])
+        .collect();
+    for item in &mut items {
+        if let Detail::Index(d) = &mut item.detail
+            && item.status != Status::Unchanged
+            && let Some(n) = d.new.as_ref().filter(|n| n.is_blocked())
+        {
+            for p in hand_placed_copies(root, n, &tracked) {
+                if !d.replaces.contains(&p) {
+                    item.note = format!("uses your {p} (moved into place)");
+                    d.replaces.push(p);
+                }
+            }
+        }
     }
 
     // ---- overrides (configs, scripts, ...) -------------------------------
@@ -324,14 +350,43 @@ pub fn build(
         dep_changes,
         items,
         warnings,
+        blocked_dirs: Vec::new(),
     }
+}
+
+/// Untracked files in `n`'s folder with the same content as `n`.
+fn hand_placed_copies(root: &Path, n: &PackFile, tracked: &BTreeSet<String>) -> Vec<String> {
+    let dir = n.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let Ok(rd) = fs::read_dir(join(root, dir)) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let rel = if dir.is_empty() {
+            name
+        } else {
+            format!("{dir}/{name}")
+        };
+        let size_ok = entry
+            .metadata()
+            .is_ok_and(|m| m.is_file() && (n.size == 0 || m.len() == n.size));
+        if size_ok
+            && !tracked.contains(&rel)
+            && fs::read(entry.path()).is_ok_and(|d| n.hashes.verify(&d).is_ok())
+        {
+            out.push(rel);
+        }
+    }
+    out.sort();
+    out
 }
 
 fn plan_index(
     root: &Path,
     o: Option<(&String, &IndexRecord)>,
     n: Option<&PackFile>,
-    untracked_projects: &BTreeMap<String, String>,
+    untracked_projects: &BTreeMap<String, Vec<String>>,
 ) -> Item {
     use Choice::*;
     let path = n
@@ -344,17 +399,18 @@ fn plan_index(
 
     let (status, note, choices): (Status, String, Vec<Choice>) = match (o, n) {
         (None, Some(n)) => {
-            if let Some(project) = n.modrinth_project() {
+            let id = n.identity();
+            if is_project_identity(&id) {
                 replaces = untracked_projects
                     .iter()
-                    .filter(|(p, proj)| {
-                        **proj == project && **p != n.path && **p != format!("{}.disabled", n.path)
+                    .filter(|(p, ids)| {
+                        ids.contains(&id) && **p != n.path && **p != format!("{}.disabled", n.path)
                     })
                     .map(|(p, _)| p.clone())
                     .collect();
             }
             match disk.hash() {
-                Some(h) if h == n.sha512 => {
+                Some(h) if h.same(&n.hashes) => {
                     (Status::Unchanged, "already installed".into(), vec![Pack])
                 }
                 Some(_) => (
@@ -367,25 +423,25 @@ fn plan_index(
                     format!("pack now ships this; replaces your {}", replaces.join(", ")),
                     vec![Pack, Mine],
                 ),
-                None if n.optional => (Status::Add, "optional (server)".into(), vec![Pack, Mine]),
+                None if n.optional => (Status::Add, "optional".into(), vec![Pack, Mine]),
                 None => (Status::Add, String::new(), vec![Pack, Mine]),
             }
         }
         (Some((op, or)), Some(n)) => {
-            if or.sha512 == n.sha512 && *op == n.path {
+            if or.hashes.same(&n.hashes) && *op == n.path {
                 let note = match &disk {
                     Disk::Missing => "removed by you (kept removed)",
                     Disk::Disabled(_) => "disabled by you",
-                    Disk::Present(h) if *h != n.sha512 => "replaced by you",
+                    Disk::Present(h) if !h.same(&n.hashes) => "replaced by you",
                     _ => "",
                 };
                 (Status::Unchanged, note.into(), vec![Pack])
             } else {
                 match &disk {
-                    Disk::Present(h) if *h == or.sha512 => {
+                    Disk::Present(h) if h.same(&or.hashes) => {
                         (Status::Update, String::new(), vec![Pack, Mine])
                     }
-                    Disk::Disabled(h) if *h == or.sha512 => {
+                    Disk::Disabled(h) if h.same(&or.hashes) => {
                         (Status::Update, "stays disabled".into(), vec![Pack, Mine])
                     }
                     Disk::Missing => (
@@ -393,7 +449,7 @@ fn plan_index(
                         "you removed this mod; pack updated it - keeping it removed".into(),
                         vec![Mine, Pack],
                     ),
-                    d if d.hash() == Some(n.sha512.as_str()) && *op == n.path => {
+                    d if d.hash().is_some_and(|h| h.same(&n.hashes)) && *op == n.path => {
                         (Status::Unchanged, "already up to date".into(), vec![Pack])
                     }
                     _ => (
@@ -410,7 +466,7 @@ fn plan_index(
                 "dropped by pack, already gone".into(),
                 vec![Pack],
             ),
-            Some(h) if h == or.sha512 => {
+            Some(h) if h.same(&or.hashes) => {
                 (Status::Remove, "dropped by pack".into(), vec![Pack, Mine])
             }
             Some(_) => (
@@ -432,7 +488,7 @@ fn plan_index(
         detail: Detail::Index(IndexDetail {
             old: o.map(|(p, r)| OldIndex {
                 path: p.clone(),
-                sha512: r.sha512.clone(),
+                hashes: r.hashes.clone(),
             }),
             new: n.cloned(),
             disk,
@@ -563,7 +619,7 @@ pub fn next_state(plan: &Plan) -> (State, BTreeMap<String, Vec<u8>>) {
                     st.files.insert(
                         n.path.clone(),
                         IndexRecord {
-                            sha512: n.sha512.clone(),
+                            hashes: n.hashes.clone(),
                             identity: n.identity(),
                         },
                     );

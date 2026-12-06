@@ -138,21 +138,26 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Where the fetched key is cached (`$PAKUMATIC_FLAME_KEY_FILE`, else
-/// `$XDG_CONFIG_HOME`/`~/.config/pakumatic/flame_api_key`).
+/// Where the fetched key is cached: `$PAKUMATIC_FLAME_KEY_FILE`, else
+/// `%APPDATA%\pakumatic\flame_api_key` on Windows (whichever shell, so
+/// PowerShell and Git Bash agree), else
+/// `$XDG_CONFIG_HOME`/`~/.config/pakumatic/flame_api_key`.
 pub fn cache_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("PAKUMATIC_FLAME_KEY_FILE") {
+    use std::path::PathBuf;
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    if let Some(p) = var("PAKUMATIC_FLAME_KEY_FILE") {
         return Some(p.into());
     }
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| std::path::PathBuf::from(h).join(".config"))
-        })?;
+    let base = if cfg!(windows) {
+        var("APPDATA").map(PathBuf::from).or_else(|| {
+            var("USERPROFILE").map(|h| PathBuf::from(h).join("AppData").join("Roaming"))
+        })
+    } else {
+        None
+    };
+    let base = base
+        .or_else(|| var("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(base.join("pakumatic").join("flame_api_key"))
 }
 
@@ -176,7 +181,9 @@ pub fn cached() -> Result<Option<String>> {
 
 /// Persist a fetched key, returning where it was written.
 pub fn store(key: &str) -> Result<std::path::PathBuf> {
-    let path = cache_path().context("no HOME/XDG_CONFIG_HOME to cache the key in")?;
+    let path = cache_path().context(
+        "no APPDATA/HOME/XDG_CONFIG_HOME to cache the key in; set PAKUMATIC_FLAME_KEY_FILE",
+    )?;
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(&path, key).with_context(|| format!("writing {}", path.display()))?;
     // The key is a secret; keep it readable only by the owner where possible.

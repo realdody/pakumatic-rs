@@ -1,6 +1,8 @@
 //! Executing a plan safely.
 //!
 //! 1. Download every new file into `.pakumatic/staging/` and verify hashes.
+//!    Files that can't be downloaded automatically (CurseForge "blocked"
+//!    mods) are looked up by hash on the server and in `--blocked-dir`s.
 //!    If anything fails, the server directory has not been touched yet.
 //! 2. Back up every file that will be overwritten or deleted (plus the old
 //!    state) into `.pakumatic/backups/<timestamp>/`.
@@ -11,7 +13,7 @@ use crate::mrpack::PackFile;
 use crate::net::Fetcher;
 use crate::plan::{Choice, Detail, Disk, Plan, Status, next_state};
 use crate::state::{self, meta_dir};
-use crate::util::{join, sha1_hex, sha512_hex};
+use crate::util::{Hashes, join};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -65,7 +67,7 @@ pub fn ops(plan: &Plan) -> Vec<Op> {
         match (&item.detail, item.choice) {
             (_, Choice::Mine) => {}
             (Detail::Index(d), _) => {
-                let unchanged_target = matches!((&d.old, &d.new), (Some(o), Some(n)) if o.path == n.path && o.sha512 == n.sha512);
+                let unchanged_target = matches!((&d.old, &d.new), (Some(o), Some(n)) if o.path == n.path && o.hashes.same(&n.hashes));
                 if let Some(o) = &d.old
                     && !unchanged_target
                 {
@@ -114,23 +116,88 @@ pub fn ops(plan: &Plan) -> Vec<Op> {
 }
 
 fn verify(file: &PackFile, data: &[u8]) -> Result<()> {
-    if sha512_hex(data) != file.sha512 {
-        bail!("sha512 mismatch");
-    }
-    if !file.sha1.is_empty() && sha1_hex(data) != file.sha1 {
-        bail!("sha1 mismatch");
-    }
-    Ok(())
+    file.hashes.verify(data)
 }
 
 fn staging_dir(root: &Path) -> PathBuf {
     meta_dir(root).join("staging")
 }
 
+/// Search the top level of `dirs` for a file with these hashes. `size` (when
+/// non-zero) is used to skip hashing files that can't match.
+pub fn find_local(dirs: &[PathBuf], hashes: &Hashes, size: u64) -> Option<(PathBuf, Vec<u8>)> {
+    for dir in dirs {
+        let Ok(rd) = fs::read_dir(dir) else { continue };
+        for entry in rd.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() || (size > 0 && meta.len() != size) {
+                continue;
+            }
+            if let Ok(data) = fs::read(entry.path())
+                && hashes.verify(&data).is_ok()
+            {
+                return Some((entry.path(), data));
+            }
+        }
+    }
+    None
+}
+
+/// Where a blocked file may already be: the folder it goes to on the server
+/// (e.g. the user dropped it into `mods/` by hand), then the `--blocked-dir`s.
+fn local_dirs(root: &Path, file: &PackFile, extra: &[PathBuf]) -> Vec<PathBuf> {
+    let parent = file.path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let mut dirs = vec![join(root, parent)];
+    dirs.extend(extra.iter().cloned());
+    dirs
+}
+
+fn is_staged(root: &Path, file: &PackFile) -> bool {
+    fs::read(staging_dir(root).join(file.hashes.key()))
+        .map(|d| verify(file, &d).is_ok())
+        .unwrap_or(false)
+}
+
+/// Files the plan would install that can't be downloaded automatically and
+/// weren't found on the server or in the plan's `blocked_dirs`.
+pub fn missing_blocked(root: &Path, plan: &Plan) -> Vec<PackFile> {
+    let mut seen = BTreeSet::new();
+    ops(plan)
+        .into_iter()
+        .filter_map(|o| match o {
+            Op::Download { file, .. } if file.is_blocked() => Some(file),
+            _ => None,
+        })
+        .filter(|f| seen.insert(f.hashes.key().to_string()))
+        .filter(|f| {
+            !is_staged(root, f)
+                && find_local(&local_dirs(root, f, &plan.blocked_dirs), &f.hashes, f.size).is_none()
+        })
+        .collect()
+}
+
+pub fn blocked_message(files: &[PackFile]) -> String {
+    let mut s = format!(
+        "{} file(s) can't be downloaded automatically (their authors disabled third-party \
+         downloads).\nDownload them in a browser, then run again with --blocked-dir <folder> \
+         (default: your Downloads folder):",
+        files.len()
+    );
+    for f in files {
+        s.push_str(&format!(
+            "\n  {}  {}",
+            f.path,
+            f.page.as_deref().unwrap_or("(no download page known)")
+        ));
+    }
+    s
+}
+
 /// Download (or reuse) all files, verifying hashes. Runs in parallel.
 fn download_all(
     root: &Path,
     files: &[&PackFile],
+    blocked_dirs: &[PathBuf],
     fetcher: &dyn Fetcher,
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<()> {
@@ -139,6 +206,7 @@ fn download_all(
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let errors = Mutex::new(Vec::new());
+    let blocked = Mutex::new(Vec::new());
     let total = files.len();
     let threads = 8.min(total.max(1));
     std::thread::scope(|s| {
@@ -147,15 +215,27 @@ fn download_all(
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(file) = files.get(i) else { break };
-                    let target = dir.join(&file.sha512);
-                    let ok = fs::read(&target)
-                        .map(|d| verify(file, &d).is_ok())
-                        .unwrap_or(false);
-                    if !ok {
+                    let target = dir.join(file.hashes.key());
+                    let ok = is_staged(root, file);
+                    if !ok && file.is_blocked() {
+                        let dirs = local_dirs(root, file, blocked_dirs);
+                        match find_local(&dirs, &file.hashes, file.size) {
+                            Some((_, d)) => {
+                                if let Err(e) = fs::write(&target, d) {
+                                    errors.lock().unwrap().push(format!("{}: {e}", file.path));
+                                }
+                            }
+                            None => blocked.lock().unwrap().push((*file).clone()),
+                        }
+                    } else if !ok {
                         let mut last = anyhow!("no download URLs");
                         let mut success = false;
                         for url in &file.urls {
-                            match fetcher.get(url).and_then(|d| verify(file, &d).map(|_| d)) {
+                            let got = match crate::serverpack::read_zip_url(url) {
+                                Some(r) => r,
+                                None => fetcher.get(url),
+                            };
+                            match got.and_then(|d| verify(file, &d).map(|_| d)) {
                                 Ok(d) => match fs::write(&target, d) {
                                     Ok(()) => {
                                         success = true;
@@ -183,6 +263,10 @@ fn download_all(
             });
         }
     });
+    let blocked = blocked.into_inner().unwrap();
+    if !blocked.is_empty() {
+        bail!("{}", blocked_message(&blocked));
+    }
     let errors = errors.into_inner().unwrap();
     if !errors.is_empty() {
         bail!(
@@ -223,7 +307,7 @@ pub fn apply(
     let downloads: Vec<&PackFile> = ops
         .iter()
         .filter_map(|o| match o {
-            Op::Download { file, .. } if seen.insert(file.sha512.clone()) => Some(file),
+            Op::Download { file, .. } if seen.insert(file.hashes.key().to_string()) => Some(file),
             _ => None,
         })
         .collect();
@@ -231,7 +315,7 @@ pub fn apply(
         "Downloading {} file(s)",
         downloads.len()
     )));
-    download_all(root, &downloads, fetcher, progress)?;
+    download_all(root, &downloads, &plan.blocked_dirs, fetcher, progress)?;
 
     // 2. backup
     progress(Progress::Step("Backing up files".into()));
@@ -296,7 +380,7 @@ pub fn apply(
             Op::Download { file, dest } => {
                 let abs = join(root, dest);
                 fs::create_dir_all(abs.parent().unwrap())?;
-                let staged = staging_dir(root).join(&file.sha512);
+                let staged = staging_dir(root).join(file.hashes.key());
                 fs::copy(&staged, &abs).with_context(|| format!("installing {dest}"))?;
                 report.downloaded += 1;
             }
@@ -347,6 +431,20 @@ pub fn list_backups(root: &Path) -> Vec<PathBuf> {
         (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().unwrap_or(0))
     });
     v
+}
+
+/// What `rollback` would undo, e.g. `2 -> 1`.
+pub fn latest_backup_summary(root: &Path) -> Option<String> {
+    let backup = list_backups(root).pop()?;
+    let m: BackupManifest =
+        serde_json::from_slice(&fs::read(backup.join("manifest.json")).ok()?).ok()?;
+    Some(format!(
+        "{} -> {}  ({} file(s) restored, {} removed)",
+        m.to_version,
+        m.from_version.as_deref().unwrap_or("(untracked)"),
+        m.saved.len(),
+        m.created.len()
+    ))
 }
 
 /// Undo the most recent update. Returns a human readable summary.

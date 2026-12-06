@@ -6,7 +6,7 @@
 //! with `env.server == "unsupported"` are skipped and `server-overrides/` is
 //! layered on top of `overrides/` (client-overrides are ignored).
 
-use crate::util::{as_text, sanitize_rel_path};
+use crate::util::{Hashes, as_text, sanitize_rel_path};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -26,12 +26,19 @@ pub struct Pack {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackFile {
     pub path: String,
-    pub sha512: String,
-    pub sha1: String,
+    /// sha512 may be empty (CurseForge only gives sha1).
+    pub hashes: Hashes,
+    /// Empty when the file can't be downloaded automatically (a CurseForge
+    /// mod whose author disabled third-party distribution); see `page`.
     pub urls: Vec<String>,
     pub size: u64,
-    /// `env.server == "optional"`
+    /// Modrinth `env.server == "optional"`, CurseForge `required: false`.
     pub optional: bool,
+    /// Explicit identity (e.g. `curseforge:<projectID>`); otherwise derived
+    /// from the URLs / file name.
+    pub id: Option<String>,
+    /// Web page where the user can download the file by hand.
+    pub page: Option<String>,
 }
 
 impl PackFile {
@@ -39,12 +46,22 @@ impl PackFile {
     /// that `sodium-0.5.jar` -> `sodium-0.6.jar` is seen as an update of the
     /// same mod (and a user's decision to remove/disable it can carry over).
     pub fn identity(&self) -> String {
-        identity_for(&self.path, &self.urls)
+        match &self.id {
+            Some(id) => id.clone(),
+            None => identity_for(&self.path, &self.urls),
+        }
     }
 
-    pub fn modrinth_project(&self) -> Option<String> {
-        self.urls.iter().find_map(|u| modrinth_project_from_url(u))
+    /// Needs to be downloaded by hand (no download URL).
+    pub fn is_blocked(&self) -> bool {
+        self.urls.is_empty()
     }
+}
+
+/// Identities that name a project on a mod platform (as opposed to ones
+/// guessed from the file name), and can be matched against API lookups.
+pub fn is_project_identity(id: &str) -> bool {
+    id.starts_with("modrinth:") || id.starts_with("curseforge:")
 }
 
 pub fn identity_for(path: &str, urls: &[String]) -> String {
@@ -158,11 +175,12 @@ pub fn parse_index(json: &[u8]) -> Result<(RawMeta, Vec<PackFile>)> {
         }
         files.push(PackFile {
             path,
-            sha512,
-            sha1,
+            hashes: Hashes { sha512, sha1 },
             urls: f.downloads,
             size: f.file_size.unwrap_or(0),
             optional: support == "optional",
+            id: None,
+            page: None,
         });
     }
     Ok((
@@ -228,7 +246,7 @@ pub fn read_pack_bytes(bytes: &[u8]) -> Result<Pack> {
 }
 
 /// Paths a pack must never write to (our own bookkeeping directory).
-fn is_reserved(path: &str) -> bool {
+pub fn is_reserved(path: &str) -> bool {
     path == crate::state::DIR || path.starts_with(&format!("{}/", crate::state::DIR))
 }
 
